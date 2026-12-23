@@ -362,12 +362,12 @@ fn fixed_nonce_is_random_and_never_logged() {
     let p = LockdownProposal::new("QA synthetic", vec!["true".into()]);
     let (a, b) = same_second(|| {
         let t = log.approve(&p).unwrap();
-        let u = t.approved_unix;
+        let u = t.approved_unix();
         (t, u)
     });
     // Same proposal, same second, same thread: tokens differ only by nonce.
     assert_eq!(a.proposal_id, b.proposal_id);
-    assert_eq!(a.approved_unix, b.approved_unix);
+    assert_eq!(a.approved_unix(), b.approved_unix());
     assert_eq!(a.binding(), b.binding());
     assert_ne!(a, b, "nonces must differ");
     assert!(format!("{a:?}").contains("<redacted>"));

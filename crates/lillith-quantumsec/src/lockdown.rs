@@ -24,7 +24,17 @@ pub enum LockdownError {
     /// typed argv plan whose display text no longer matches). Nothing ran.
     #[error("refused unsafe command plan: {0}")]
     UnsafeCommand(String),
+    /// Token is older than [`CONSENT_TOKEN_TTL_SECS`], or its approval time
+    /// is more than [`CONSENT_TOKEN_FUTURE_SKEW_SECS`] in the future.
+    #[error("consent token expired; seal the proposal again")]
+    TokenExpired,
 }
+
+/// How long a blood-seal token stays usable after approval.
+pub const CONSENT_TOKEN_TTL_SECS: u64 = 120;
+/// How far ahead of the clock an approval time may be before the token is
+/// rejected (tolerates small clock adjustments).
+pub const CONSENT_TOKEN_FUTURE_SKEW_SECS: u64 = 60;
 
 /// A proposed lockdown: exact commands the shield wants to run.
 ///
@@ -240,14 +250,19 @@ enum Step {
 /// carries a random nonce that is never logged, printed, or serialized, and
 /// deliberately implements neither `Serialize` nor `Deserialize` so it cannot
 /// be forged from (or leaked into) data.
-#[derive(Clone, PartialEq, Eq)]
+///
+/// Deliberately not [`Clone`]: "consumed" is kept on the token itself, so a
+/// copyable token would let one blood seal run twice. The approval time is
+/// crate-private so callers cannot push it forward to stretch the
+/// [`CONSENT_TOKEN_TTL_SECS`] window.
+#[derive(PartialEq, Eq)]
 pub struct ConsentToken {
     /// Proposal id this token unlocks.
     pub proposal_id: String,
     /// Random nonce (hex, 128-bit). Secret: never logged.
     pub(crate) nonce: String,
     /// Unix epoch of approval.
-    pub approved_unix: u64,
+    pub(crate) approved_unix: u64,
     /// SHA-256 binding digest of the approved proposal.
     pub(crate) binding: String,
     /// Consumed after one successful execute.
@@ -296,6 +311,18 @@ impl ConsentToken {
     /// Non-secret binding digest (safe to log; identifies what was sealed).
     pub fn binding(&self) -> &str {
         &self.binding
+    }
+
+    /// Unix epoch of the approval.
+    pub fn approved_unix(&self) -> u64 {
+        self.approved_unix
+    }
+
+    /// Whether the token is past its [`CONSENT_TOKEN_TTL_SECS`] window, or
+    /// dated more than [`CONSENT_TOKEN_FUTURE_SKEW_SECS`] ahead of the clock.
+    fn is_expired_at(&self, now: u64) -> bool {
+        now.saturating_sub(self.approved_unix) > CONSENT_TOKEN_TTL_SECS
+            || self.approved_unix.saturating_sub(now) > CONSENT_TOKEN_FUTURE_SKEW_SECS
     }
 }
 
@@ -420,8 +447,13 @@ fn expand_tilde(
 /// commands, argv and flags at the time of the seal). Argv proposals spawn
 /// each command directly (no shell); legacy REAL string proposals use
 /// `sh -c`; LOCAL SIMULATION proposals only ever run `echo` / `true` argv.
-/// On success the token is marked consumed. Without a matching token this
-/// returns [`LockdownError::ConsentRequired`] and runs nothing.
+/// The token is marked consumed before any command runs, so a command that
+/// fails to spawn part-way through cannot be retried and re-run the commands
+/// that already ran. Without a matching token this returns
+/// [`LockdownError::ConsentRequired`] and runs nothing. A token older than
+/// [`CONSENT_TOKEN_TTL_SECS`], or more than [`CONSENT_TOKEN_FUTURE_SKEW_SECS`]
+/// ahead of the clock, returns [`LockdownError::TokenExpired`] and runs
+/// nothing (it is not spent).
 ///
 /// [`LockdownProposal::proposal_only`] proposals consume the token and return
 /// an empty output list without spawning (acknowledge / log only).
@@ -438,8 +470,14 @@ pub fn execute_with_token(
     if token.binding != proposal.binding_digest() {
         return Err(LockdownError::ConsentRequired);
     }
+    if token.is_expired_at(now_unix()) {
+        return Err(LockdownError::TokenExpired);
+    }
+    // Spend the token before anything runs, so a command that fails to
+    // spawn part-way through can't be retried and re-run the commands
+    // that already ran.
+    token.consumed = true;
     if proposal.proposal_only {
-        token.consumed = true;
         return Ok(Vec::new());
     }
     // Validate the whole plan before spawning anything.
@@ -470,7 +508,6 @@ pub fn execute_with_token(
             .map_err(|e| LockdownError::Spawn(e.to_string()))?;
         outs.push(out);
     }
-    token.consumed = true;
     Ok(outs)
 }
 
@@ -713,6 +750,96 @@ mod tests {
         let d = format!("{t:?}");
         assert!(!d.contains(&t.nonce));
         assert!(d.contains("<redacted>"));
+    }
+
+    #[test]
+    fn proposal_only_flag_change_is_refused() {
+        let p = LockdownProposal::new("flags", vec!["false".into()]);
+        let tok = tok(&p);
+        let mut flipped = p.clone();
+        flipped.proposal_only = true;
+        assert!(!tok.matches(&flipped));
+    }
+
+    fn tok_of(p: &LockdownProposal) -> ConsentToken {
+        ConsentToken::issue(p).unwrap()
+    }
+
+    #[test]
+    fn expired_token_is_rejected() {
+        let mut p = LockdownProposal::new("ttl", vec!["true".into()]);
+        p.proposal_only = true;
+        let mut tok = tok(&p);
+        tok.approved_unix = now_unix().saturating_sub(CONSENT_TOKEN_TTL_SECS + 1);
+        assert_eq!(
+            execute_with_token(&p, &mut tok).unwrap_err(),
+            LockdownError::TokenExpired
+        );
+        assert!(!tok.consumed, "a rejected token must not be spent");
+
+        let mut future = tok_of(&p);
+        future.approved_unix = now_unix() + CONSENT_TOKEN_FUTURE_SKEW_SECS + 5;
+        assert_eq!(
+            execute_with_token(&p, &mut future).unwrap_err(),
+            LockdownError::TokenExpired
+        );
+
+        // Still inside the TTL: runs once.
+        let mut fresh = tok_of(&p);
+        fresh.approved_unix = now_unix().saturating_sub(CONSENT_TOKEN_TTL_SECS - 5);
+        assert!(execute_with_token(&p, &mut fresh).is_ok());
+        assert!(fresh.consumed);
+    }
+
+    #[test]
+    fn token_is_spent_before_spawn_even_if_spawn_fails() {
+        // A real argv plan whose program does not exist: the spawn fails,
+        // and the seal is still spent, so it cannot be retried.
+        let mut p = LockdownProposal::from_argv(
+            "spawn fails",
+            vec![vec!["/nonexistent/lqca4-no-such-program".into()]],
+        );
+        p.local_simulation = false;
+        p.proposal_only = false;
+        let mut t = tok(&p);
+        assert!(matches!(
+            execute_with_token(&p, &mut t).unwrap_err(),
+            LockdownError::Spawn(_)
+        ));
+        assert!(t.consumed);
+        assert_eq!(
+            execute_with_token(&p, &mut t).unwrap_err(),
+            LockdownError::TokenConsumed
+        );
+    }
+
+    #[test]
+    fn length_prefixed_binding_cannot_shift_field_boundaries() {
+        // Delimiter-injection analogue: moving bytes between adjacent fields
+        // (summary <-> a command line, argv words) must change the digest.
+        let a0 = LockdownProposal::new("s", vec!["ab".into(), "c".into()]);
+        let mut b = a0.clone();
+        b.commands = vec!["a".into(), "bc".into()];
+        assert_ne!(a0.binding_digest(), b.binding_digest());
+        let mut a = a0.clone();
+        a.summary = "s:ab".into();
+        a.commands = vec!["c".into()];
+        let mut c = a.clone();
+        c.summary = "s".into();
+        c.commands = vec!["ab:c".into()];
+        assert_ne!(a.binding_digest(), c.binding_digest());
+        let x = LockdownProposal::from_argv("x", vec![vec!["echo".into(), "a b".into()]]);
+        let mut y =
+            LockdownProposal::from_argv("x", vec![vec!["echo".into(), "a".into(), "b".into()]]);
+        assert_ne!(x.binding_digest(), y.binding_digest());
+        // A token sealed for one never unlocks the other, even with same id.
+        y.id = x.id.clone();
+        let mut t = tok(&x);
+        assert!(!t.matches(&y));
+        assert_eq!(
+            execute_with_token(&y, &mut t).unwrap_err(),
+            LockdownError::ConsentRequired
+        );
     }
 
     #[test]
