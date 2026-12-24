@@ -307,7 +307,7 @@ mod tests {
         let log = ConsentLog::open_in(dir.clone()).unwrap();
         let p = LockdownProposal::local_simulation_default();
         let tok = log.approve(&p).unwrap();
-        assert_eq!(tok.proposal_id, p.id);
+        assert_eq!(tok.proposal_id(), p.id);
         log.deny(&p).unwrap();
         let text = std::fs::read_to_string(log.today_path()).unwrap();
         let lines: Vec<_> = text.lines().filter(|l| !l.is_empty()).collect();

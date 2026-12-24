@@ -28,6 +28,11 @@ pub enum LockdownError {
     /// is more than [`CONSENT_TOKEN_FUTURE_SKEW_SECS`] in the future.
     #[error("consent token expired; seal the proposal again")]
     TokenExpired,
+    /// `PATH`, `HOME` or the working directory changed since the blood seal,
+    /// so a command could resolve to something other than what was shown.
+    /// Nothing ran, and the token is not spent.
+    #[error("execution environment changed since the blood seal ({0}); seal the proposal again")]
+    EnvironmentChanged(String),
 }
 
 /// How long a blood-seal token stays usable after approval.
@@ -134,6 +139,12 @@ impl LockdownProposal {
     }
 
     /// Exact text shown on the blood-seal terminal slab.
+    ///
+    /// Control characters (newline, CR, ESC, …) and Unicode bidi controls
+    /// inside a command are shown as visible escapes (`\n`, `\r`,
+    /// `\u{1b}`, `\u{202e}`, …), so a command cannot draw a second,
+    /// unprefixed line or rewrite the card. Commands without such
+    /// characters are shown verbatim, unchanged.
     pub fn detail_block(&self) -> String {
         let flag = if self.local_simulation {
             "# RED TEAM = LOCAL SIMULATION ONLY\n"
@@ -145,7 +156,7 @@ impl LockdownProposal {
         let body = self
             .commands
             .iter()
-            .map(|c| format!("$ {c}"))
+            .map(|c| format!("$ {}", visible_command(c)))
             .collect::<Vec<_>>()
             .join("\n");
         format!("{flag}{body}")
@@ -257,8 +268,9 @@ enum Step {
 /// [`CONSENT_TOKEN_TTL_SECS`] window.
 #[derive(PartialEq, Eq)]
 pub struct ConsentToken {
-    /// Proposal id this token unlocks.
-    pub proposal_id: String,
+    /// Proposal id this token unlocks. Private so callers cannot rewrite
+    /// the id a seal was issued for; read it with [`Self::proposal_id`].
+    proposal_id: String,
     /// Random nonce (hex, 128-bit). Secret: never logged.
     pub(crate) nonce: String,
     /// Unix epoch of approval.
@@ -267,6 +279,45 @@ pub struct ConsentToken {
     pub(crate) binding: String,
     /// Consumed after one successful execute.
     pub(crate) consumed: bool,
+    /// `PATH`, `HOME` and working directory when the token was issued.
+    env: EnvBinding,
+}
+
+/// Execution environment a seal was issued in. A bare program name is
+/// looked up on `PATH`, a leading `~/` expands from `HOME`, and a relative
+/// path resolves against the working directory, all at execution time; the
+/// seal is only honoured while these are unchanged.
+#[derive(PartialEq, Eq)]
+struct EnvBinding {
+    path: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    cwd: Option<std::path::PathBuf>,
+}
+
+impl EnvBinding {
+    fn capture() -> Self {
+        Self {
+            path: std::env::var_os("PATH"),
+            home: std::env::var_os("HOME"),
+            cwd: std::env::current_dir().ok(),
+        }
+    }
+
+    /// Names of the entries that differ from the current environment.
+    fn changed_since_seal(&self) -> Vec<&'static str> {
+        let now = Self::capture();
+        let mut changed = Vec::new();
+        if self.path != now.path {
+            changed.push("PATH");
+        }
+        if self.home != now.home {
+            changed.push("HOME");
+        }
+        if self.cwd != now.cwd {
+            changed.push("working directory");
+        }
+        changed
+    }
 }
 
 impl std::fmt::Debug for ConsentToken {
@@ -292,15 +343,24 @@ impl ConsentToken {
             approved_unix: now_unix(),
             binding: proposal.binding_digest(),
             consumed: false,
+            env: EnvBinding::capture(),
         })
     }
 
+    /// Proposal id this token unlocks.
+    pub fn proposal_id(&self) -> &str {
+        &self.proposal_id
+    }
+
     /// Whether this token unlocks `proposal` (same id **and** the exact same
-    /// commands / argv / flags that were sealed, and not yet consumed).
+    /// commands / argv / flags that were sealed, not yet consumed, not
+    /// expired, and the execution environment unchanged since the seal).
     pub fn matches(&self, proposal: &LockdownProposal) -> bool {
         !self.consumed
             && self.proposal_id == proposal.id
             && self.binding == proposal.binding_digest()
+            && !self.is_expired_at(now_unix())
+            && self.env.changed_since_seal().is_empty()
     }
 
     /// Whether the token has been used.
@@ -421,6 +481,34 @@ fn hex(bytes: &[u8]) -> String {
             let _ = write!(s, "{b:02x}");
             s
         })
+}
+
+/// Show a command line so it cannot fake or rewrite the card: every control
+/// character and Unicode bidi control becomes a visible escape. Text without
+/// such characters is returned unchanged.
+fn visible_command(c: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(c.len());
+    for ch in c.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() || is_bidi_control(c) => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Unicode bidirectional formatting controls (can visually reorder text).
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// Expand a leading `~/` in a plain argv word to `$HOME` (what `sh` would
