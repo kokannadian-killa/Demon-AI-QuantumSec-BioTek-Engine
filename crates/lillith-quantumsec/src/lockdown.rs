@@ -1,8 +1,8 @@
 //! Lockdown proposals: exact command strings, never executed without a
 //! [`ConsentToken`] issued after a blood-seal approval.
 
-use std::path::Path;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -708,11 +708,16 @@ pub fn execute_with_token(
     if programs != token.programs {
         let names: Vec<String> = programs
             .iter()
-            .zip(token.programs.iter().chain(std::iter::repeat(&ProgramBinding {
-                name: String::new(),
-                resolved: None,
-                sha256: None,
-            })))
+            .zip(
+                token
+                    .programs
+                    .iter()
+                    .chain(std::iter::repeat(&ProgramBinding {
+                        name: String::new(),
+                        resolved: None,
+                        sha256: None,
+                    })),
+            )
             .filter(|(now, sealed)| now != sealed)
             .map(|(now, _)| now.name.clone())
             .collect();

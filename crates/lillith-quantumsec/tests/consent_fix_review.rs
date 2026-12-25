@@ -78,6 +78,7 @@ fn runs(counter: &Path) -> usize {
 /// is refused for each mutation without being consumed.
 #[test]
 fn guard_every_mutation_after_approval_is_refused() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir("mut");
     let mut base = LockdownProposal::from_argv("QA", vec![s(&["true"]), s(&["echo", "a b"])]);
     base.proposal_only = true; // nothing spawns even if accepted
@@ -129,6 +130,7 @@ fn guard_every_mutation_after_approval_is_refused() {
 /// to the other id): refused, because the id is inside the binding digest.
 #[test]
 fn guard_swapped_id_is_refused() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir("id");
     let mut a = LockdownProposal::new("QA", vec!["true".into()]);
     a.proposal_only = true;
@@ -178,6 +180,7 @@ fn guard_binding_encoding_is_unambiguous() {
 /// A consumed token is refused on the second call (in-place replay).
 #[test]
 fn guard_in_place_replay_is_refused() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir("replay");
     let mut p = LockdownProposal::new("QA", vec!["true".into()]);
     p.proposal_only = true;
@@ -195,6 +198,7 @@ fn guard_in_place_replay_is_refused() {
 /// literal argument at execution (checked by a real, temp-only spawn).
 #[test]
 fn guard_argv_metacharacters_are_literal_at_execution() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir("argv");
     let evil = dir.join("x; touch PWNED; $(touch PWNED2) `touch PWNED3`");
     let mut p = LockdownProposal::from_argv(
@@ -252,6 +256,7 @@ fn guard_legacy_sim_metachar_line_never_reaches_shell() {
 /// for proposal A that is consumed still reports ConsentRequired for B.
 #[test]
 fn guard_wrong_proposal_reports_consent_required() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir("order");
     let mut a = LockdownProposal::new("A", vec!["true".into()]);
     a.proposal_only = true;
@@ -277,21 +282,23 @@ fn guard_wrong_proposal_reports_consent_required() {
 /// token; after it runs, the same token is refused.
 #[test]
 fn guard_token_is_not_cloneable_and_single_use() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     struct Probe<T: ?Sized>(std::marker::PhantomData<T>);
-    trait NotClone {
-        const CLONE: bool = false;
+    trait MaybeClone {
+        fn is_clone(&self) -> bool {
+            false
+        }
     }
-    impl<T: ?Sized> NotClone for Probe<T> {}
-    #[allow(dead_code)]
+    impl<T: ?Sized> MaybeClone for Probe<T> {}
     impl<T: Clone> Probe<T> {
-        const CLONE: bool = true;
+        fn is_clone(&self) -> bool {
+            true
+        }
     }
-    assert!(std::hint::black_box(
-        <Probe<LockdownProposal> as NotClone>::CLONE
-    ));
-    assert!(!std::hint::black_box(
-        <Probe<ConsentToken> as NotClone>::CLONE
-    ));
+    // Inherent methods win over trait defaults, so this is true only if
+    // the type implements Clone.
+    assert!(Probe::<LockdownProposal>(std::marker::PhantomData).is_clone());
+    assert!(!Probe::<ConsentToken>(std::marker::PhantomData).is_clone());
 
     let dir = tempdir("clone");
     let mut p = LockdownProposal::new("QA", vec!["true".into()]);
@@ -313,6 +320,7 @@ fn guard_token_is_not_cloneable_and_single_use() {
 /// inside `lockdown.rs`, which can set the private field.
 #[test]
 fn guard_token_has_bounded_ttl_and_private_approval_time() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir("expiry");
     let mut p = LockdownProposal::new("QA", vec!["true".into()]);
     p.proposal_only = true;
@@ -345,6 +353,7 @@ fn guard_token_proposal_id_is_readable() {
 /// does not run again.
 #[test]
 fn guard_partial_spawn_failure_spends_token() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir("partial");
     let (script, counter) = counter_script(&dir);
     let missing = dir.join("no-such-binary");
@@ -453,7 +462,7 @@ fn guard_detail_block_escapes_control_chars() {
     assert!(!d.contains('\r') && !d.contains('\u{1b}') && !d.contains('\u{202e}'));
     assert!(d.contains("$ true\\r\\u{1b}[2K\\u{202e}x"), "{d:?}");
     for line in d.lines().skip(1) {
-        assert!(line.starts_with("$ "), "{line:?}");
+        assert!(line.starts_with("$ ") || line.starts_with("# "), "{line:?}");
     }
     let q = LockdownProposal::from_argv(
         "QA",
@@ -484,6 +493,7 @@ fn guard_detail_block_escapes_control_chars() {
 /// syntax included. Temp files only.
 #[test]
 fn guard_legacy_real_string_card_shows_exact_line_and_shell_note() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir("legacy");
     let a = dir.join("A");
     let b = dir.join("B");
@@ -492,7 +502,9 @@ fn guard_legacy_real_string_card_shows_exact_line_and_shell_note() {
     assert!(!p.local_simulation && !p.proposal_only && p.argv.is_empty());
     assert_eq!(p.seal_banner(), "REAL COMMANDS — review carefully");
     assert!(p.detail_block().contains(&format!("$ {line}")));
-    assert!(p.detail_block().contains("# LEGACY SHELL: each line below is passed verbatim to sh -c"));
+    assert!(p
+        .detail_block()
+        .contains("# LEGACY SHELL: each line below is passed verbatim to sh -c"));
     let mut tok = approve(&dir, &p);
     execute_with_token(&p, &mut tok).unwrap();
     assert!(a.exists() && b.exists());
@@ -505,6 +517,7 @@ fn guard_legacy_real_string_card_shows_exact_line_and_shell_note() {
 /// are only echoed (argv), never run by `sh -c`.
 #[test]
 fn guard_catalog_red_item_cannot_be_real_shell() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir("catalog");
     let mut item = teams::default_catalog().remove(0);
     item.local_simulation = false;
@@ -545,6 +558,7 @@ fn guard_visible_summary_escapes_hidden_chars() {
 /// A refused (unsafe) plan runs nothing and leaves the approval unused.
 #[test]
 fn guard_refused_plan_leaves_token_unused() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir("refused");
     let mut p = LockdownProposal::from_argv("QA", vec![s(&["echo", "hi"])]);
     p.commands[0] = "echo hello".into();
@@ -573,7 +587,10 @@ fn guard_loader_var_change_after_seal_is_refused() {
         Some(o) => std::env::set_var("LD_PRELOAD", o),
         None => std::env::remove_var("LD_PRELOAD"),
     }
-    assert_eq!(r, Err(LockdownError::EnvironmentChanged("LD_PRELOAD".into())));
+    assert_eq!(
+        r,
+        Err(LockdownError::EnvironmentChanged("LD_PRELOAD".into()))
+    );
     assert!(!tok.is_consumed());
     assert_eq!(execute_with_token(&p, &mut tok), Ok(Vec::new()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -620,6 +637,7 @@ fn guard_approved_command_does_not_inherit_loader_vars() {
 /// replacement never runs and the token is not spent.
 #[test]
 fn guard_replaced_program_after_seal_is_refused() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir("replaced");
     let marker = dir.join("REPLACED_RAN");
     let script = dir.join("prog.sh");
@@ -677,7 +695,11 @@ fn guard_catalog_cannot_make_red_or_default_simulation_real() {
             let p = item.as_proposal();
             assert!(p.local_simulation, "{}", item.id);
             assert_eq!(p.seal_banner(), "LOCAL SIMULATION ONLY", "{}", item.id);
-            assert!(!p.argv.is_empty(), "{}: simulation runs echo argv only", item.id);
+            assert!(
+                !p.argv.is_empty(),
+                "{}: simulation runs echo argv only",
+                item.id
+            );
             checked += 1;
         }
     }

@@ -15,6 +15,8 @@
 //! a random never-logged nonce, and no shell for LOCAL SIMULATION cards.
 #![cfg(unix)]
 
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use std::path::Path;
 
 use lillith_quantumsec::consent::ConsentLog;
@@ -229,6 +231,7 @@ fn fixed_unit_path_metacharacters_stay_literal() {
 /// nothing spawns even on the accepted path.
 #[test]
 fn fixed_token_rejects_same_id_with_mutated_commands() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir("iii");
     let log = ConsentLog::open_in(dir.join("consent")).unwrap();
     let mut approved = LockdownProposal::new("QA synthetic", vec!["true".into()]);
@@ -388,6 +391,7 @@ fn fixed_nonce_is_random_and_never_logged() {
 /// shown line quotes it so it cannot break out either.
 #[test]
 fn fixed_local_simulation_echo_cannot_break_out() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut bot = registry::default_registry().remove(0);
     bot.deploy_command = "x'; printf BREAKOUT; echo '".into();
     let p = bot.deploy_proposal(Path::new("/tmp/qa-biotek"));
