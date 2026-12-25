@@ -245,7 +245,7 @@ impl SettingsTab for QuantumSecTab {
             if let Some(choice) = lockdown_blood_seal(
                 ctx,
                 egui::Id::new("qsec-blood-seal"),
-                &p.summary,
+                &p.visible_summary(),
                 &p.detail_block(),
                 p.seal_banner(),
             ) {

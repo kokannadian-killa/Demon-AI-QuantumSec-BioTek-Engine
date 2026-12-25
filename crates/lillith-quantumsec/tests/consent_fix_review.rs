@@ -22,6 +22,7 @@ use std::sync::Mutex;
 use lillith_quantumsec::consent::ConsentLog;
 use lillith_quantumsec::lockdown::{
     execute_with_token, render_argv, ConsentToken, LockdownError, LockdownProposal,
+    CONSENT_TOKEN_TTL_SECS,
 };
 use lillith_quantumsec::teams;
 
@@ -282,10 +283,12 @@ fn guard_token_is_not_cloneable_and_single_use() {
     }
     impl<T: ?Sized> NotClone for Probe<T> {}
     #[allow(dead_code)]
-    impl<T: ?Sized + Clone> Probe<T> {
+    impl<T: Clone> Probe<T> {
         const CLONE: bool = true;
     }
-    assert!(std::hint::black_box(<Probe<LockdownProposal> as NotClone>::CLONE));
+    assert!(std::hint::black_box(
+        <Probe<LockdownProposal> as NotClone>::CLONE
+    ));
     assert!(!std::hint::black_box(
         <Probe<ConsentToken> as NotClone>::CLONE
     ));
@@ -319,7 +322,7 @@ fn guard_token_has_bounded_ttl_and_private_approval_time() {
         .unwrap()
         .as_secs();
     assert!(tok.approved_unix() <= now && now - tok.approved_unix() <= 5);
-    assert!(CONSENT_TOKEN_TTL_SECS > 0 && CONSENT_TOKEN_TTL_SECS <= 300);
+    const { assert!(CONSENT_TOKEN_TTL_SECS > 0 && CONSENT_TOKEN_TTL_SECS <= 300) };
     assert!(tok.matches(&p));
     assert_eq!(execute_with_token(&p, &mut tok), Ok(Vec::new()));
     let _ = std::fs::remove_dir_all(&dir);

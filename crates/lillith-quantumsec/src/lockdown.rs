@@ -1,6 +1,7 @@
 //! Lockdown proposals: exact command strings, never executed without a
 //! [`ConsentToken`] issued after a blood-seal approval.
 
+use std::path::Path;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -127,6 +128,14 @@ impl LockdownProposal {
         p
     }
 
+    /// Summary as the blood-seal card must show it: direction overrides,
+    /// invisible characters and control characters are shown as visible
+    /// escapes (see [`LockdownProposal::detail_block`]). The stored
+    /// [`LockdownProposal::summary`] itself is unchanged and still bound.
+    pub fn visible_summary(&self) -> String {
+        visible_text(&self.summary)
+    }
+
     /// Banner / target chip on the blood-seal card.
     pub fn seal_banner(&self) -> &'static str {
         if self.local_simulation {
@@ -150,13 +159,15 @@ impl LockdownProposal {
             "# RED TEAM = LOCAL SIMULATION ONLY\n"
         } else if self.proposal_only {
             "# PROPOSAL, not run — acknowledge only; commands are not executed\n"
+        } else if self.argv.is_empty() {
+            "# REAL COMMANDS — review carefully\n# LEGACY SHELL: each line below is passed verbatim to sh -c; shell syntax (; | && $() ` ` > <) keeps its meaning\n"
         } else {
             "# REAL COMMANDS — review carefully\n"
         };
         let body = self
             .commands
             .iter()
-            .map(|c| format!("$ {}", visible_command(c)))
+            .map(|c| format!("$ {}", visible_text(c)))
             .collect::<Vec<_>>()
             .join("\n");
         format!("{flag}{body}")
@@ -279,8 +290,11 @@ pub struct ConsentToken {
     pub(crate) binding: String,
     /// Consumed after one successful execute.
     pub(crate) consumed: bool,
-    /// `PATH`, `HOME` and working directory when the token was issued.
+    /// `PATH`, `HOME`, working directory and dynamic-loader variables when
+    /// the token was issued.
     env: EnvBinding,
+    /// Content hash of every program file the sealed plan would spawn.
+    programs: Vec<ProgramBinding>,
 }
 
 /// Execution environment a seal was issued in. A bare program name is
@@ -292,6 +306,30 @@ struct EnvBinding {
     path: Option<std::ffi::OsString>,
     home: Option<std::ffi::OsString>,
     cwd: Option<std::path::PathBuf>,
+    loader: Vec<Option<std::ffi::OsString>>,
+}
+
+/// Dynamic-loader variables that can make a spawned program run other code
+/// than its file contains. They are bound to the seal and removed from the
+/// environment of every approved command.
+const LOADER_VARS: [&str; 8] = [
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "LD_ORIGIN_PATH",
+    "LD_PROFILE",
+    "LD_DYNAMIC_WEAK",
+    "GLIBC_TUNABLES",
+    "GCONV_PATH",
+];
+
+/// One program a sealed plan spawns: the name as written, the file it
+/// resolved to, and the SHA-256 of that file's contents at seal time.
+#[derive(Debug, PartialEq, Eq)]
+struct ProgramBinding {
+    name: String,
+    resolved: Option<std::path::PathBuf>,
+    sha256: Option<String>,
 }
 
 impl EnvBinding {
@@ -300,6 +338,7 @@ impl EnvBinding {
             path: std::env::var_os("PATH"),
             home: std::env::var_os("HOME"),
             cwd: std::env::current_dir().ok(),
+            loader: LOADER_VARS.iter().map(std::env::var_os).collect(),
         }
     }
 
@@ -316,8 +355,76 @@ impl EnvBinding {
         if self.cwd != now.cwd {
             changed.push("working directory");
         }
+        for (i, name) in LOADER_VARS.iter().enumerate() {
+            if self.loader.get(i) != now.loader.get(i) {
+                changed.push(name);
+            }
+        }
         changed
     }
+}
+
+fn sha256_file(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(hex(&sha256::digest(&bytes)))
+}
+
+/// Resolve a program name the way `execvp` does: a name with `/` is a path
+/// (relative to the working directory), otherwise the first match on `PATH`.
+fn resolve_program(name: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let is_exec = |p: &Path| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    };
+    if name.as_bytes().contains(&b'/') {
+        let p = std::path::PathBuf::from(name);
+        return is_exec(&p).then(|| p.canonicalize().unwrap_or(p));
+    }
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let dir = if dir.as_os_str().is_empty() {
+            std::path::PathBuf::from(".")
+        } else {
+            dir
+        };
+        let cand = dir.join(name);
+        if is_exec(&cand) {
+            return Some(cand.canonicalize().unwrap_or(cand));
+        }
+    }
+    None
+}
+
+/// Fingerprint every program `proposal` would spawn. Plans that cannot run
+/// (proposal-only, or refused by validation) spawn nothing and bind nothing.
+fn program_bindings(proposal: &LockdownProposal) -> Vec<ProgramBinding> {
+    if proposal.proposal_only {
+        return Vec::new();
+    }
+    let Ok(steps) = proposal.execution_plan() else {
+        return Vec::new();
+    };
+    let home = std::env::var_os("HOME");
+    steps
+        .iter()
+        .map(|step| {
+            let name: std::ffi::OsString = match step {
+                Step::Argv(a) => expand_tilde(&a[0], home.as_deref())
+                    .unwrap_or_else(|_| std::ffi::OsString::from(&a[0])),
+                Step::Shell(_) => "sh".into(),
+            };
+            let resolved = resolve_program(&name);
+            let sha256 = resolved.as_deref().and_then(sha256_file);
+            ProgramBinding {
+                name: name.to_string_lossy().into_owned(),
+                resolved,
+                sha256,
+            }
+        })
+        .collect()
 }
 
 impl std::fmt::Debug for ConsentToken {
@@ -344,6 +451,7 @@ impl ConsentToken {
             binding: proposal.binding_digest(),
             consumed: false,
             env: EnvBinding::capture(),
+            programs: program_bindings(proposal),
         })
     }
 
@@ -486,7 +594,7 @@ fn hex(bytes: &[u8]) -> String {
 /// Show a command line so it cannot fake or rewrite the card: every control
 /// character and Unicode bidi control becomes a visible escape. Text without
 /// such characters is returned unchanged.
-fn visible_command(c: &str) -> String {
+fn visible_text(c: &str) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(c.len());
     for ch in c.chars() {
@@ -494,7 +602,7 @@ fn visible_command(c: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() || is_bidi_control(c) => {
+            c if c.is_control() || is_bidi_control(c) || is_invisible(c) => {
                 let _ = write!(out, "\\u{{{:x}}}", c as u32);
             }
             c => out.push(c),
@@ -508,6 +616,29 @@ fn is_bidi_control(c: char) -> bool {
     matches!(
         c,
         '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Invisible or default-ignorable characters (zero-width, joiners, BOM,
+/// soft hyphen, tags, variation selectors, line/paragraph separators).
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200d}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2065}'
+            | '\u{206a}'..='\u{206f}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{e0000}'..='\u{e0fff}'
     )
 }
 
@@ -561,15 +692,35 @@ pub fn execute_with_token(
     if token.is_expired_at(now_unix()) {
         return Err(LockdownError::TokenExpired);
     }
-    // Spend the token before anything runs, so a command that fails to
-    // spawn part-way through can't be retried and re-run the commands
-    // that already ran.
-    token.consumed = true;
+    let changed = token.env.changed_since_seal();
+    if !changed.is_empty() {
+        return Err(LockdownError::EnvironmentChanged(changed.join(", ")));
+    }
     if proposal.proposal_only {
+        // Spend the token before anything runs.
+        token.consumed = true;
         return Ok(Vec::new());
     }
-    // Validate the whole plan before spawning anything.
+    // Validate the whole plan before spawning anything. A refused plan
+    // runs nothing, so the seal is not spent.
     let steps = proposal.execution_plan()?;
+    let programs = program_bindings(proposal);
+    if programs != token.programs {
+        let names: Vec<String> = programs
+            .iter()
+            .zip(token.programs.iter().chain(std::iter::repeat(&ProgramBinding {
+                name: String::new(),
+                resolved: None,
+                sha256: None,
+            })))
+            .filter(|(now, sealed)| now != sealed)
+            .map(|(now, _)| now.name.clone())
+            .collect();
+        return Err(LockdownError::EnvironmentChanged(format!(
+            "program file changed: {}",
+            names.join(", ")
+        )));
+    }
     let home = std::env::var_os("HOME");
     let mut cmds = Vec::with_capacity(steps.len());
     for step in &steps {
@@ -587,8 +738,17 @@ pub fn execute_with_token(
                 c
             }
         };
+        let mut cmd = cmd;
+        // Approved commands never inherit dynamic-loader injection variables.
+        for v in LOADER_VARS {
+            cmd.env_remove(v);
+        }
         cmds.push(cmd);
     }
+    // Spend the token before anything runs, so a command that fails to
+    // spawn part-way through can't be retried and re-run the commands
+    // that already ran.
+    token.consumed = true;
     let mut outs = Vec::with_capacity(cmds.len());
     for mut c in cmds {
         let out = c
