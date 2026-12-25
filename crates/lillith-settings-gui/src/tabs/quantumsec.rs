@@ -162,6 +162,17 @@ impl Default for QuantumSecTab {
     }
 }
 
+impl QuantumSecTab {
+    /// Open the blood-seal card for `proposal`. An open card is never
+    /// replaced: while one is showing, a new proposal is ignored, so one
+    /// YES can only approve the exact command the card is showing.
+    fn open_seal(&mut self, proposal: LockdownProposal) {
+        if self.pending.is_none() {
+            self.pending = Some(proposal);
+        }
+    }
+}
+
 impl SettingsTab for QuantumSecTab {
     fn id(&self) -> &str {
         "quantumsec"
@@ -180,7 +191,7 @@ impl SettingsTab for QuantumSecTab {
                 self.awakening_checked = true;
             }
             "blood-seal" | "blood_seal" | "lockdown" => {
-                self.pending = Some(LockdownProposal::local_simulation_default());
+                self.open_seal(LockdownProposal::local_simulation_default());
                 self.awakening_checked = true;
                 self.show_awakening = false;
             }
@@ -210,7 +221,7 @@ impl SettingsTab for QuantumSecTab {
                 self.awakening_checked = true;
                 self.show_awakening = false;
                 let hint = PathBuf::from("/usr/lib/systemd/user/lillith-quantumsec.service");
-                self.pending = Some(units::enable_quantumsec_unit_proposal(&hint));
+                self.open_seal(units::enable_quantumsec_unit_proposal(&hint));
             }
             _ => {}
         }
@@ -244,7 +255,9 @@ impl SettingsTab for QuantumSecTab {
         if let Some(p) = self.pending.clone() {
             if let Some(choice) = lockdown_blood_seal(
                 ctx,
-                egui::Id::new("qsec-blood-seal"),
+                // Id follows the exact sealed plan, so a different proposal
+                // never inherits this card's popup state.
+                egui::Id::new(("qsec-blood-seal", p.id.as_str(), p.binding_digest())),
                 &p.visible_summary(),
                 &p.detail_block(),
                 p.seal_banner(),
@@ -436,7 +449,7 @@ impl SettingsTab for QuantumSecTab {
                             self.open_whisper(&item.title, &item.whisper);
                         }
                         if chrome::blade_button(ui, "Propose…", true).clicked() {
-                            self.pending = Some(item.as_proposal());
+                            self.open_seal(item.as_proposal());
                             shared.toast(format!("Blood seal: {}", item.title), pal::CYBER_CRIMSON);
                         }
                     });
@@ -484,7 +497,7 @@ impl SettingsTab for QuantumSecTab {
                         }
                         if chrome::blade_button(ui, "Deploy…", true).clicked() {
                             if let Some(h) = &self.biotek {
-                                self.pending = Some(bot.deploy_proposal(h));
+                                self.open_seal(bot.deploy_proposal(h));
                                 shared.toast(
                                     format!("Blood seal: deploy {}", bot.id),
                                     pal::CYBER_PURPLE,
@@ -518,7 +531,7 @@ impl SettingsTab for QuantumSecTab {
             if chrome::stone_button(ui, "Propose Fish helpers (blood seal)").clicked() {
                 if let Some(h) = &self.biotek {
                     let profile = DeviceProfile::collect(h);
-                    self.pending = Some(profile.fish_apply_proposal());
+                    self.open_seal(profile.fish_apply_proposal());
                 }
             }
             if let Some(p) = &self.last_report {
@@ -536,7 +549,7 @@ impl SettingsTab for QuantumSecTab {
             ui.add_space(4.0);
             if chrome::blade_button(ui, "Propose LOCAL SIMULATION lockdown", true).clicked() {
                 let p = LockdownProposal::local_simulation_default();
-                self.pending = Some(p);
+                self.open_seal(p);
                 shared.toast(
                     "Blood seal opened — review the exact commands",
                     pal::CYBER_CRIMSON,
@@ -565,11 +578,11 @@ impl SettingsTab for QuantumSecTab {
             );
             if chrome::blade_button(ui, "Propose enable user unit…", true).clicked() {
                 let hint = PathBuf::from("/usr/lib/systemd/user/lillith-quantumsec.service");
-                self.pending = Some(units::enable_quantumsec_unit_proposal(&hint));
+                self.open_seal(units::enable_quantumsec_unit_proposal(&hint));
                 shared.toast("Blood seal: enable QuantumSec unit", pal::CYBER_CRIMSON);
             }
             if chrome::stone_button(ui, "Propose disable user unit…").clicked() {
-                self.pending = Some(units::disable_quantumsec_unit_proposal());
+                self.open_seal(units::disable_quantumsec_unit_proposal());
             }
         });
 

@@ -103,6 +103,31 @@ pub struct TeamItem {
 }
 
 impl TeamItem {
+    /// Whether this item is a LOCAL SIMULATION, whatever `catalog.json` says.
+    ///
+    /// Red is always local simulation only. An item whose id is one of the
+    /// shipped default simulation items stays a simulation even if the file
+    /// sets `local_simulation: false`.
+    pub fn effective_local_simulation(&self) -> bool {
+        self.local_simulation
+            || self.team == TeamColor::Red
+            || default_catalog()
+                .iter()
+                .any(|d| d.id == self.id && d.local_simulation)
+    }
+
+    /// Whether sealing this item only acknowledges it (nothing runs).
+    ///
+    /// A shipped default item that is "PROPOSAL, not run" stays that way
+    /// even if `catalog.json` sets `proposal_only: false`, so the file cannot
+    /// turn a shipped proposal into a real command.
+    pub fn effective_proposal_only(&self) -> bool {
+        self.proposal_only
+            || default_catalog()
+                .iter()
+                .any(|d| d.id == self.id && d.proposal_only && !d.local_simulation)
+    }
+
     /// Build a [`LockdownProposal`] for the blood seal (never executes here).
     ///
     /// LOCAL SIMULATION items become typed argv: the banner echoes the
@@ -111,7 +136,8 @@ impl TeamItem {
     /// only echoed (shown, not run). Nothing from `catalog.json` reaches a
     /// shell. Non-simulation items keep their exact caller-authored lines.
     pub fn as_proposal(&self) -> LockdownProposal {
-        let mut p = if self.local_simulation {
+        let local_simulation = self.effective_local_simulation();
+        let mut p = if local_simulation {
             let banner_text = format!(
                 "[QuantumSec] {} LOCAL SIMULATION: {}",
                 self.team.label(),
@@ -145,8 +171,8 @@ impl TeamItem {
         };
         let suffix = p.id.trim_start_matches("lockdown-").to_string();
         p.id = format!("{}-{}", self.id, suffix);
-        p.local_simulation = self.local_simulation;
-        p.proposal_only = self.proposal_only && !self.local_simulation;
+        p.local_simulation = local_simulation;
+        p.proposal_only = self.effective_proposal_only() && !local_simulation;
         p
     }
 }

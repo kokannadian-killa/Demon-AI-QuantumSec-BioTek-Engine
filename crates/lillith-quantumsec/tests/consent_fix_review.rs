@@ -475,12 +475,15 @@ fn guard_detail_block_escapes_control_chars() {
 
 // ------------------------------------------------------------ open findings
 
-/// OPEN FINDING (legacy sh -c, known gap): a REAL legacy string line is shown
+/// Legacy sh -c (kept on purpose, now labelled): a REAL legacy string line is
+/// shown verbatim and hash-bound, then run by `sh -c` with full shell meaning
+/// (here `;` runs a second command). The card shows the exact line, shell
+/// syntax included, under a LEGACY SHELL note saying it is passed to sh -c.: a REAL legacy string line is shown
 /// verbatim and hash-bound, then run by `sh -c` with full shell meaning
 /// (here `;` runs a second command). The card shows the exact line, shell
 /// syntax included. Temp files only.
 #[test]
-fn open_finding_legacy_real_string_runs_shell_semantics() {
+fn guard_legacy_real_string_card_shows_exact_line_and_shell_note() {
     let dir = tempdir("legacy");
     let a = dir.join("A");
     let b = dir.join("B");
@@ -489,18 +492,19 @@ fn open_finding_legacy_real_string_runs_shell_semantics() {
     assert!(!p.local_simulation && !p.proposal_only && p.argv.is_empty());
     assert_eq!(p.seal_banner(), "REAL COMMANDS — review carefully");
     assert!(p.detail_block().contains(&format!("$ {line}")));
+    assert!(p.detail_block().contains("# LEGACY SHELL: each line below is passed verbatim to sh -c"));
     let mut tok = approve(&dir, &p);
     execute_with_token(&p, &mut tok).unwrap();
     assert!(a.exists() && b.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// OPEN FINDING (catalog can define REAL items): `teams::load_catalog`
-/// accepts any same-user `catalog.json` item with `local_simulation=false`
-/// and `proposal_only=false`; its lines become a REAL legacy `sh -c` card,
-/// which still needs the user's blood seal of the exact lines.
+/// Was OPEN FINDING (catalog can define REAL items): the first default item
+/// is a Red simulation. Even if `catalog.json` sets `local_simulation=false`
+/// and `proposal_only=false`, it stays a LOCAL SIMULATION card whose lines
+/// are only echoed (argv), never run by `sh -c`.
 #[test]
-fn open_finding_catalog_item_can_be_real_shell() {
+fn guard_catalog_red_item_cannot_be_real_shell() {
     let dir = tempdir("catalog");
     let mut item = teams::default_catalog().remove(0);
     item.local_simulation = false;
@@ -509,10 +513,199 @@ fn open_finding_catalog_item_can_be_real_shell() {
     teams::save_catalog(&dir, &[item]).unwrap();
     let loaded = teams::load_catalog(&dir);
     let p = loaded[0].as_proposal();
-    assert_eq!(p.seal_banner(), "REAL COMMANDS — review carefully");
-    assert!(p.argv.is_empty(), "legacy string -> sh -c on execution");
+    assert_eq!(p.seal_banner(), "LOCAL SIMULATION ONLY");
+    assert!(p.local_simulation && !p.argv.is_empty());
     let mut tok = approve(&dir, &p);
     let outs = execute_with_token(&p, &mut tok).unwrap();
-    assert_eq!(String::from_utf8_lossy(&outs[0].stdout), "QA SECOND");
+    let text: String = outs
+        .iter()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .collect();
+    assert!(!text.contains("QA SECOND"), "{text:?}");
+    assert!(text.contains("(shown, not run)"), "{text:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The approval summary is shown with direction overrides and invisible
+/// characters escaped; plain summaries are unchanged.
+#[test]
+fn guard_visible_summary_escapes_hidden_chars() {
+    let p = LockdownProposal::new(
+        "Safe check\u{202e}evil\u{200b}\nnext\u{feff}",
+        vec!["true".into()],
+    );
+    let v = p.visible_summary();
+    assert!(!v.contains('\u{202e}') && !v.contains('\u{200b}') && !v.contains('\u{feff}'));
+    assert!(!v.contains('\n'));
+    assert_eq!(v, "Safe check\\u{202e}evil\\u{200b}\\nnext\\u{feff}");
+    let plain = LockdownProposal::new("Plain summary — ok", vec!["true".into()]);
+    assert_eq!(plain.visible_summary(), "Plain summary — ok");
+}
+
+/// A refused (unsafe) plan runs nothing and leaves the approval unused.
+#[test]
+fn guard_refused_plan_leaves_token_unused() {
+    let dir = tempdir("refused");
+    let mut p = LockdownProposal::from_argv("QA", vec![s(&["echo", "hi"])]);
+    p.commands[0] = "echo hello".into();
+    let mut tok = approve(&dir, &p);
+    assert!(matches!(
+        execute_with_token(&p, &mut tok),
+        Err(LockdownError::UnsafeCommand(_))
+    ));
+    assert!(!tok.is_consumed());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Loader variables are bound to the seal: changing LD_PRELOAD after the
+/// seal refuses execution without spending the token.
+#[test]
+fn guard_loader_var_change_after_seal_is_refused() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempdir("loader");
+    let mut p = LockdownProposal::new("QA", vec!["true".into()]);
+    p.proposal_only = true;
+    let mut tok = approve(&dir, &p);
+    let old = std::env::var_os("LD_PRELOAD");
+    std::env::set_var("LD_PRELOAD", dir.join("inject.so"));
+    let r = execute_with_token(&p, &mut tok);
+    match old {
+        Some(o) => std::env::set_var("LD_PRELOAD", o),
+        None => std::env::remove_var("LD_PRELOAD"),
+    }
+    assert_eq!(r, Err(LockdownError::EnvironmentChanged("LD_PRELOAD".into())));
+    assert!(!tok.is_consumed());
+    assert_eq!(execute_with_token(&p, &mut tok), Ok(Vec::new()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Loader variables present at seal time are removed from the approved
+/// command's environment.
+#[test]
+fn guard_approved_command_does_not_inherit_loader_vars() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempdir("loader-env");
+    let old_pre = std::env::var_os("LD_PRELOAD");
+    let old_lib = std::env::var_os("LD_LIBRARY_PATH");
+    std::env::set_var("LD_PRELOAD", "");
+    std::env::set_var("LD_LIBRARY_PATH", dir.join("libs"));
+    let script = dir.join("show-env.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho \"pre=${LD_PRELOAD-unset} lib=${LD_LIBRARY_PATH-unset}\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut p = LockdownProposal::from_argv("QA", vec![vec![script.display().to_string()]]);
+    p.proposal_only = false;
+    let mut tok = approve(&dir, &p);
+    let r = execute_with_token(&p, &mut tok);
+    match old_pre {
+        Some(o) => std::env::set_var("LD_PRELOAD", o),
+        None => std::env::remove_var("LD_PRELOAD"),
+    }
+    match old_lib {
+        Some(o) => std::env::set_var("LD_LIBRARY_PATH", o),
+        None => std::env::remove_var("LD_LIBRARY_PATH"),
+    }
+    let outs = r.unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&outs[0].stdout).trim(),
+        "pre=unset lib=unset"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A program file replaced between the seal and execution is refused; the
+/// replacement never runs and the token is not spent.
+#[test]
+fn guard_replaced_program_after_seal_is_refused() {
+    let dir = tempdir("replaced");
+    let marker = dir.join("REPLACED_RAN");
+    let script = dir.join("prog.sh");
+    std::fs::write(&script, "#!/bin/sh\necho original\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut p = LockdownProposal::from_argv("QA", vec![vec![script.display().to_string()]]);
+    p.proposal_only = false;
+    let mut tok = approve(&dir, &p);
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    let r = execute_with_token(&p, &mut tok);
+    assert!(
+        matches!(&r, Err(LockdownError::EnvironmentChanged(m)) if m.starts_with("program file changed")),
+        "{r:?}"
+    );
+    assert!(!marker.exists());
+    assert!(!tok.is_consumed());
+    // Restoring the sealed contents lets the same seal run once.
+    std::fs::write(&script, "#!/bin/sh\necho original\n").unwrap();
+    let outs = execute_with_token(&p, &mut tok).unwrap();
+    assert_eq!(String::from_utf8_lossy(&outs[0].stdout).trim(), "original");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// catalog.json cannot turn a Red item, or a shipped default simulation
+/// item, into a real one.
+#[test]
+fn guard_catalog_cannot_make_red_or_default_simulation_real() {
+    let dir = tempdir("catalog-red");
+    let mut items = teams::default_catalog();
+    for i in items.iter_mut() {
+        if i.local_simulation {
+            i.local_simulation = false;
+            i.proposal_only = false;
+            i.commands = vec!["printf 'QA'; printf ' SECOND'".into()];
+        }
+    }
+    let mut red = items[0].clone();
+    red.id = "red-custom".into();
+    red.team = teams::TeamColor::Red;
+    red.local_simulation = false;
+    items.push(red);
+    teams::save_catalog(&dir, &items).unwrap();
+    let loaded = teams::load_catalog(&dir);
+    let mut checked = 0;
+    for item in &loaded {
+        if item.team == teams::TeamColor::Red
+            || teams::default_catalog()
+                .iter()
+                .any(|d| d.id == item.id && d.local_simulation)
+        {
+            let p = item.as_proposal();
+            assert!(p.local_simulation, "{}", item.id);
+            assert_eq!(p.seal_banner(), "LOCAL SIMULATION ONLY", "{}", item.id);
+            assert!(!p.argv.is_empty(), "{}: simulation runs echo argv only", item.id);
+            checked += 1;
+        }
+    }
+    assert!(checked >= 3, "{checked}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// catalog.json cannot turn a shipped "PROPOSAL, not run" item into a real
+/// command that runs.
+#[test]
+fn guard_catalog_cannot_make_default_proposal_run() {
+    let dir = tempdir("catalog-blue");
+    let mut items = teams::default_catalog();
+    for i in items.iter_mut() {
+        if i.proposal_only {
+            i.proposal_only = false;
+        }
+    }
+    teams::save_catalog(&dir, &items).unwrap();
+    for item in teams::load_catalog(&dir) {
+        if teams::default_catalog()
+            .iter()
+            .any(|d| d.id == item.id && d.proposal_only)
+        {
+            let p = item.as_proposal();
+            assert!(p.proposal_only, "{}", item.id);
+            assert_eq!(p.seal_banner(), "PROPOSAL, not run");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
